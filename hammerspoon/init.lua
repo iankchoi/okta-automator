@@ -1,5 +1,7 @@
 package.path = "./hammerspoon/?.lua;./hammerspoon/?/init.lua;" .. package.path
 
+require("hs.ipc")
+
 local flow = require("okta_automator.flow")
 local keychain = require("okta_automator.keychain")
 
