@@ -1,5 +1,5 @@
 -- tests/run.lua
-local specFiles = { "tests/state_spec.lua" }
+local specFiles = { "tests/state_spec.lua", "tests/keychain_spec.lua" }
 
 local total, failed = 0, 0
 for _, path in ipairs(specFiles) do
