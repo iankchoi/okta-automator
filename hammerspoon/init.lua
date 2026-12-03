@@ -23,11 +23,13 @@ local function runAppleScript(script)
   return hs.osascript.applescript(script)
 end
 
+-- Canvas resolves umich.instructure.com -> canvas.it.umich.edu; match both
+-- so an already-settled tab is still recognized as "the Canvas tab" on reuse.
 local FIND_CANVAS_TAB = [[
   set targetTab to missing value
   repeat with w in windows
     repeat with t in tabs of w
-      if (URL of t contains "instructure.com") then
+      if (URL of t contains "instructure.com") or (URL of t contains "canvas.it.umich.edu") then
         set targetTab to t
         exit repeat
       end if
@@ -61,6 +63,21 @@ local function ensureTabs()
         tell window 1 to set mailTab to make new tab with properties {URL:"https://mail.google.com"}
       end if
       set current tab of (first window whose tabs contains targetTab) to targetTab
+      set prevURL to ""
+      repeat 30 times
+        delay 0.3
+        set curURL to URL of targetTab
+        set settled to false
+        try
+          if (do JavaScript "document.readyState" in targetTab) is "complete" then
+            if curURL is prevURL then
+              set settled to true
+            end if
+          end if
+        end try
+        set prevURL to curURL
+        if settled then exit repeat
+      end repeat
       return URL of targetTab
     end tell
   ]]
@@ -92,34 +109,35 @@ actions.submitUsername = function()
   hs.eventtap.keyStroke({}, "return")
 end
 
+-- The approve button has no visible title ("Yes, it's me" is not real UI
+-- text) — it's only identifiable via its accessibility identifier,
+-- confirmed live by inspecting the real window's AX tree.
+local function oktaVerifyConfirmButton()
+  local app = hs.application.find("Okta Verify")
+  if not app then return nil end
+  local win = app:allWindows()[1]
+  if not win then return nil end
+  local axWin = hs.axuielement.windowElement(win)
+  if not axWin then return nil end
+  local children = axWin.AXChildren
+  if not children then return nil end
+  for _, c in ipairs(children) do
+    if c.AXIdentifier == "confirmButton" then
+      return c
+    end
+  end
+  return nil
+end
+
 actions.isApproveVisible = function()
-  local script = [[
-    if application process "Okta Verify" exists then
-      tell application "System Events"
-        tell process "Okta Verify"
-          if (count of windows) > 0 then
-            if exists button "Yes, it's me" of window 1 then
-              return "true"
-            end if
-          end if
-        end tell
-      end tell
-    end if
-    return "false"
-  ]]
-  local ok, result = runAppleScript(script)
-  return ok and result == "true"
+  return oktaVerifyConfirmButton() ~= nil
 end
 
 actions.clickApprove = function()
-  local script = [[
-    tell application "System Events"
-      tell process "Okta Verify"
-        click button "Yes, it's me" of window 1
-      end tell
-    end tell
-  ]]
-  runAppleScript(script)
+  local btn = oktaVerifyConfirmButton()
+  if btn then
+    btn:performAction("AXPress")
+  end
 end
 
 actions.isPasswordFieldVisible = function()
