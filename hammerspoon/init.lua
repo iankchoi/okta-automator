@@ -14,6 +14,7 @@ local OKTA_HOST_PATTERN = "okta"
 local opts = {
   approveTimeoutSec = 20,
   passwordTimeoutSec = 20,
+  loginTimeoutSec = 15,
   pollIntervalSec = 0.5,
   sleep = function(seconds) hs.timer.usleep(seconds * 1000000) end,
   oktaHostPattern = OKTA_HOST_PATTERN,
@@ -38,16 +39,22 @@ local FIND_CANVAS_TAB = [[
   end repeat
 ]]
 
+-- Deliberately does not activate Safari or select any tab as current — the
+-- common case (already logged in) must be a true no-op, not a focus-yank or
+-- a reselect that can wake/reload a suspended tab and lose in-page state.
+-- Only a freshly created tab needs the settle-wait, since reading a URL
+-- off an existing, already-loaded tab needs no delay.
 local function ensureTabs()
   local script = [[
     tell application "Safari"
-      activate
       if (count of windows) = 0 then
         make new document
       end if
   ]] .. FIND_CANVAS_TAB .. [[
+      set isNewCanvasTab to false
       if targetTab is missing value then
         tell window 1 to set targetTab to make new tab with properties {URL:"https://umich.instructure.com"}
+        set isNewCanvasTab to true
       end if
       set mailTab to missing value
       repeat with w in windows
@@ -62,22 +69,23 @@ local function ensureTabs()
       if mailTab is missing value then
         tell window 1 to set mailTab to make new tab with properties {URL:"https://mail.google.com"}
       end if
-      set current tab of (first window whose tabs contains targetTab) to targetTab
-      set prevURL to ""
-      repeat 30 times
-        delay 0.3
-        set curURL to URL of targetTab
-        set settled to false
-        try
-          if (do JavaScript "document.readyState" in targetTab) is "complete" then
-            if curURL is prevURL then
-              set settled to true
+      if isNewCanvasTab then
+        set prevURL to ""
+        repeat 30 times
+          delay 0.3
+          set curURL to URL of targetTab
+          set settled to false
+          try
+            if (do JavaScript "document.readyState" in targetTab) is "complete" then
+              if curURL is prevURL then
+                set settled to true
+              end if
             end if
-          end if
-        end try
-        set prevURL to curURL
-        if settled then exit repeat
-      end repeat
+          end try
+          set prevURL to curURL
+          if settled then exit repeat
+        end repeat
+      end if
       return URL of targetTab
     end tell
   ]]
@@ -104,8 +112,16 @@ actions.getCanvasURL = function()
 end
 
 actions.submitUsername = function()
-  local safari = hs.application.find("Safari")
-  if safari then safari:activate() end
+  local script = [[
+    tell application "Safari"
+  ]] .. FIND_CANVAS_TAB .. [[
+      if targetTab is missing value then return
+      set current tab of (first window whose tabs contains targetTab) to targetTab
+      activate
+    end tell
+  ]]
+  runAppleScript(script)
+  hs.timer.usleep(300000)
   hs.eventtap.keyStroke({}, "return")
 end
 
@@ -129,8 +145,33 @@ local function oktaVerifyConfirmButton()
   return nil
 end
 
+-- Okta sometimes shows a factor-selection screen ("Okta Verify" vs
+-- "Password" tiles) before sending the approve push at all — confirmed
+-- live. Click it at most once per run; it's a no-op if the screen isn't
+-- showing (button not found) or the push has already arrived.
+local factorClicked = false
+
+local function clickOktaVerifyFactorIfPresent()
+  local script = [[
+    tell application "Safari"
+  ]] .. FIND_CANVAS_TAB .. [[
+      if targetTab is missing value then return false
+      return do JavaScript "(function(){var b=Array.from(document.querySelectorAll('button')).find(function(e){return e.innerText.indexOf('Okta FastPass')>=0});if(b){b.click();return true;}return false;})()" in targetTab
+    end tell
+  ]]
+  local ok, result = runAppleScript(script)
+  return ok and result == true
+end
+
 actions.isApproveVisible = function()
-  return oktaVerifyConfirmButton() ~= nil
+  if oktaVerifyConfirmButton() ~= nil then
+    return true
+  end
+  if not factorClicked then
+    factorClicked = true
+    clickOktaVerifyFactorIfPresent()
+  end
+  return false
 end
 
 actions.clickApprove = function()
@@ -141,7 +182,9 @@ actions.clickApprove = function()
 end
 
 actions.isPasswordFieldVisible = function()
-  local ok, result = canvasJS([[document.querySelector('input[type=password]') !== null]])
+  -- offsetParent check excludes hidden password-manager decoy fields
+  -- that querySelector alone would match.
+  local ok, result = canvasJS([[(function(){var p=document.querySelector('input[type=password]');return !!p && p.offsetParent !== null;})()]])
   return ok and result == true
 end
 
@@ -159,6 +202,12 @@ actions.focusPasswordField = function()
 end
 
 actions.isPasswordFieldFocused = function()
+  -- DOM focus alone isn't enough — confirm Safari also has real OS-level
+  -- keyboard focus before the caller sends system-wide keystrokes.
+  local frontmost = hs.application.frontmostApplication()
+  if not frontmost or frontmost:name() ~= "Safari" then
+    return false
+  end
   local ok, result = canvasJS([[document.activeElement && document.activeElement.type === 'password']])
   return ok and result == true
 end
@@ -172,17 +221,41 @@ actions.typePassword = function(password)
   hs.eventtap.keyStroke({}, "return")
 end
 
+actions.isLoginComplete = function()
+  local script = [[
+    tell application "Safari"
+  ]] .. FIND_CANVAS_TAB .. [[
+      if targetTab is missing value then return "NO_TAB"
+      return URL of targetTab
+    end tell
+  ]]
+  local ok, url = runAppleScript(script)
+  if not ok or not url or url == "NO_TAB" then
+    return false
+  end
+  return url:lower():find(OKTA_HOST_PATTERN, 1, true) == nil
+end
+
 actions.alert = function(message)
   hs.alert.show(message, 5)
 end
 
 _G.oktaAutomatorRunOnce = function()
+  factorClicked = false
   local ok, url = ensureTabs()
-  lastCanvasURL = (ok and url) or ""
+  if not ok or not url or url == "" then
+    actions.alert("Okta auto-verify: could not read the Canvas tab's URL")
+    return "cannot_determine_url"
+  end
+  lastCanvasURL = url
   return flow.run(actions, opts)
 end
 
-local oktaWatcher = hs.caffeinate.watcher.new(function(event)
+-- Must be a global (or otherwise rooted) reference — a `local` here is
+-- unreachable once this chunk finishes running, and Hammerspoon watchers
+-- stop firing once garbage collected. A `local` would make the single
+-- trigger this whole feature depends on stop silently and unpredictably.
+_G.oktaWatcher = hs.caffeinate.watcher.new(function(event)
   if event == hs.caffeinate.watcher.screensDidUnlock then
     oktaAutomatorRunOnce()
   end

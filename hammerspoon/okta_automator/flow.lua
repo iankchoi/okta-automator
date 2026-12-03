@@ -46,6 +46,17 @@ function M.run(actions, opts)
   end
 
   actions.typePassword(password)
+
+  local loginOk = state.waitFor(actions.isLoginComplete, {
+    intervalSec = opts.pollIntervalSec,
+    timeoutSec = opts.loginTimeoutSec,
+    sleep = opts.sleep,
+  })
+  if not loginOk then
+    actions.alert("Okta auto-verify: password submitted but login did not complete (wrong password?)")
+    return "login_failed"
+  end
+
   return "ok"
 end
 

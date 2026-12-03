@@ -14,13 +14,14 @@ local function fakeActions(overrides)
     isPasswordFieldFocused = function() return true end,
     getPassword = function() return "secret123", nil end,
     typePassword = function(pw) table.insert(calls, "typePassword:" .. pw) end,
+    isLoginComplete = function() return true end,
     alert = function(msg) table.insert(calls, "alert:" .. msg) end,
   }
   for k, v in pairs(overrides or {}) do a[k] = v end
   return a, calls
 end
 
-local opts = { approveTimeoutSec = 1, passwordTimeoutSec = 1, pollIntervalSec = 0.1, sleep = function(_) end, oktaHostPattern = "okta" }
+local opts = { approveTimeoutSec = 1, passwordTimeoutSec = 1, loginTimeoutSec = 1, pollIntervalSec = 0.1, sleep = function(_) end, oktaHostPattern = "okta" }
 
 local tests = {}
 
@@ -84,6 +85,21 @@ function tests.test_missing_password_alerts_and_stops()
   assert(calls[2] == "clickApprove", calls[2])
   assert(calls[3] == "focusPasswordField", calls[3])
   assert(calls[4]:find("alert:", 1, true) == 1, calls[4])
+end
+
+function tests.test_login_failed_alerts_when_password_rejected()
+  local actions, calls = fakeActions({
+    getCanvasURL = function() return "https://login.okta.umich.edu/signin" end,
+    isLoginComplete = function() return false end,
+  })
+  local status = flow.run(actions, opts)
+  assert(status == "login_failed", status)
+  assert(#calls == 5, "expected submitUsername, clickApprove, focusPasswordField, typePassword, alert, got " .. #calls)
+  assert(calls[1] == "submitUsername", calls[1])
+  assert(calls[2] == "clickApprove", calls[2])
+  assert(calls[3] == "focusPasswordField", calls[3])
+  assert(calls[4] == "typePassword:secret123", calls[4])
+  assert(calls[5]:find("alert:", 1, true) == 1, calls[5])
 end
 
 function tests.test_password_not_focused_aborts()

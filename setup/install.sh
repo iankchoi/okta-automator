@@ -35,6 +35,9 @@ security add-generic-password -U -s "okta-automator" -a "okta-automator" -w "$pw
 unset pw
 echo "Keychain entry saved."
 
+osascript -e 'tell application "System Events" to make login item at end with properties {path:"/Applications/Hammerspoon.app", hidden:false}' >/dev/null 2>&1 || true
+echo "Added Hammerspoon as a login item (so this survives a restart)."
+
 echo
 echo "Two manual steps left:"
 echo "1. Accessibility permission: a System Settings pane will open now. Enable Hammerspoon there."
