@@ -3,9 +3,9 @@
 ## Intent
 Every morning, opening Mail (mail.google.com, UMich account) and Canvas
 (umich.instructure.com) in Safari requires manually clicking through a
-fresh Okta login: confirm the autofilled username, enter the password,
-then tap a matching number in the Okta Verify app. This costs real time
-and attention each morning. The goal is to have this happen automatically
+fresh Okta login: confirm the autofilled username, approve a "Yes, it's
+me" prompt in the Okta Verify Mac app, then enter the password. This
+costs real time and attention each morning. The goal is to have this happen automatically
 the moment the Mac is unlocked, so Mail and Canvas are already
 authenticated by the time the user looks at the screen.
 
@@ -14,8 +14,9 @@ authenticated by the time the user looks at the screen.
   Constraints for why).
 - Open Safari to `mail.google.com` and `umich.instructure.com` at once.
 - Drive Canvas's Okta login to completion: submit the autofilled
-  username, type the UMich password, and tap the matching number in the
-  Okta Verify Mac app.
+  username, click "Yes, it's me" in the Okta Verify Mac app (a plain
+  approve button, no code or number involved), then type the UMich
+  password.
 - Leave Mail alone after that — completing Canvas's challenge authorizes
   the shared Okta SSO session, so Mail loads on its own.
 
@@ -89,23 +90,23 @@ authenticated by the time the user looks at the screen.
    actually sitting on a login page.
 4. On Canvas's Okta page, the username is already autofilled, so the
    script sends Enter to submit it.
-5. On the password screen, the script does **not** touch Safari's "Fill
-   with Password" affordance. It clicks into the password field,
-   confirms that field is actually focused (since the next step types
-   blindly, as if from the keyboard, with no window scoping — worth
-   checking focus immediately beforehand rather than assuming it), and
-   uses simulated keystrokes (`hs.eventtap.keyStrokes`, not direct DOM
-   value-setting — Okta's login widget is JS-driven and won't register a
-   value set without real input events) to type the password read from
-   the dedicated Keychain entry, then sends Enter.
-6. Okta shows a number on the Canvas tab. The script reads that number
-   off the page, switches to the Okta Verify Mac app, and clicks the
-   button showing the matching number.
+5. The Okta Verify Mac app pops up a window with a single "Yes, it's
+   me" approve button — no code or number to match. The script switches
+   to that app and clicks it.
+6. Back in Safari, the password field appears. The script does **not**
+   touch Safari's "Fill with Password" affordance. It clicks into the
+   password field, confirms that field is actually focused (since the
+   next step types blindly, as if from the keyboard, with no window
+   scoping — worth checking focus immediately beforehand rather than
+   assuming it), and uses simulated keystrokes (`hs.eventtap.keyStrokes`,
+   not direct DOM value-setting — Okta's login widget is JS-driven and
+   won't register a value set without real input events) to type the
+   password read from the dedicated Keychain entry, then sends Enter.
 7. Canvas finishes loading, authenticated. The already-open Mail tab
    picks up the same Okta SSO session and loads without a separate
    challenge — matching what the user already observes doing this
    manually (solving Canvas's challenge once is what unlocks Mail too).
-8. Each wait (page load, number appearing, etc.) waits for the actual
+8. Each wait (page load, approve button appearing, etc.) waits for the actual
    page/element to show up rather than a fixed delay, up to a generous
    timeout. If anything doesn't resolve — including the network not
    being back yet right after waking from real sleep — the script stops
@@ -121,9 +122,9 @@ It is never written to a script file or log.
 
 ## What's left to the builder
 - The exact Accessibility-tree element names/paths for the Okta password
-  field, the number-challenge text, and the Okta Verify app's number
-  buttons — to be discovered by inspecting the live pages/app during
-  implementation and testing on this machine.
+  field and the Okta Verify app's "Yes, it's me" approve button — to be
+  discovered by inspecting the live pages/app during implementation and
+  testing on this machine.
 - The one-time manual setup steps: installing Hammerspoon, granting it
   Accessibility permission in System Settings, and creating the Keychain
   entry.
