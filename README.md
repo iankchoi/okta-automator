@@ -1,14 +1,15 @@
 # Okta Auto-Verify
 
 Every morning, opening Mail (`mail.google.com`, UMich account) and Canvas
-(`umich.instructure.com`) in Safari means clicking through a fresh Okta
-login: confirm the username, approve a "Yes, it's me" prompt in the Okta
-Verify Mac app, then type the password. This automates that: the moment
-the Mac is unlocked, it drives Canvas's Okta login to completion on its
-own, so Mail and Canvas are already open and authenticated.
+(`canvas.it.umich.edu`) in Safari means clicking through a fresh Okta
+login: confirm the username, approve a push in the Okta Verify Mac app,
+then type the password. This automates that: the moment the Mac is
+unlocked, it drives Canvas's Okta login to completion on its own, so Mail
+and Canvas are already open and authenticated.
 
 See [`okta-automator-design.md`](okta-automator-design.md) for the full
-design and reasoning.
+design and reasoning, and [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md) for what's
+still unverified and open decisions from the build.
 
 ## Setup (one-time)
 
