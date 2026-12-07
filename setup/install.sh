@@ -35,8 +35,10 @@ security add-generic-password -U -s "okta-automator" -a "okta-automator" -w "$pw
 unset pw
 echo "Keychain entry saved."
 
-osascript -e 'tell application "System Events" to make login item at end with properties {path:"/Applications/Hammerspoon.app", hidden:false}' >/dev/null 2>&1 || true
-echo "Added Hammerspoon as a login item (so this survives a restart)."
+echo "Launch-at-login is handled by hammerspoon/init.lua itself (hs.autoLaunch), not this script,"
+echo "since the legacy System Events login-item call this script used to make silently fails on"
+echo "current macOS. Launch Hammerspoon once now and it will register itself and self-heal on"
+echo "every future config reload."
 
 echo
 echo "Two manual steps left:"

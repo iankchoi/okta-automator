@@ -2,6 +2,15 @@ package.path = "./hammerspoon/?.lua;./hammerspoon/?/init.lua;" .. package.path
 
 require("hs.ipc")
 
+-- install.sh's AppleScript-based login item registration silently failed
+-- on this machine (legacy System Events "make login item" vs. modern
+-- Login Items management) — this is the real, supported API and it
+-- self-heals every config load/reload, so a reinstall or an
+-- accidentally-unchecked login item fixes itself on the next reload.
+if not hs.autoLaunch() then
+  hs.autoLaunch(true)
+end
+
 local flow = require("okta_automator.flow")
 local keychain = require("okta_automator.keychain")
 
@@ -24,20 +33,84 @@ local function runAppleScript(script)
   return hs.osascript.applescript(script)
 end
 
+-- Safari profile windows expose their profile in the AppleScript `name`
+-- property as "<Profile> — <page title>" (confirmed live) — there is no
+-- dedicated scripting property for it. Every lookup below is scoped to
+-- this window specifically so a Personal-profile window that happens to
+-- be frontmost (or holds its own stray Canvas/Mail tab) is never touched.
+local SAFARI_PROFILE_NAME = "Michigan"
+
+local FIND_PROFILE_WINDOW = [[
+  set profileWindow to missing value
+  repeat with w in windows
+    if (name of w) starts with "]] .. SAFARI_PROFILE_NAME .. [[ — " then
+      set profileWindow to w
+      exit repeat
+    end if
+  end repeat
+]]
+
 -- Canvas resolves umich.instructure.com -> canvas.it.umich.edu; match both
 -- so an already-settled tab is still recognized as "the Canvas tab" on reuse.
-local FIND_CANVAS_TAB = [[
+local FIND_CANVAS_TAB = FIND_PROFILE_WINDOW .. [[
   set targetTab to missing value
-  repeat with w in windows
-    repeat with t in tabs of w
+  if profileWindow is not missing value then
+    repeat with t in tabs of profileWindow
       if (URL of t contains "instructure.com") or (URL of t contains "canvas.it.umich.edu") then
         set targetTab to t
         exit repeat
       end if
     end repeat
-    if targetTab is not missing value then exit repeat
-  end repeat
+  end if
 ]]
+
+-- Safari has no scripting property to create a window in a specific
+-- profile, so a missing profile window is created via its File-menu
+-- command ("New Michigan Window") through the Accessibility API instead —
+-- confirmed live to be named exactly this given SAFARI_PROFILE_NAME.
+local function profileWindowExists()
+  local ok, count = runAppleScript([[
+    tell application "Safari"
+      set n to 0
+      repeat with w in windows
+        if (name of w) starts with "]] .. SAFARI_PROFILE_NAME .. [[ — " then set n to n + 1
+      end repeat
+      return n
+    end tell
+  ]])
+  return ok and count ~= nil and count > 0
+end
+
+local function clickNewProfileWindowMenuItem()
+  local app = hs.application.find("Safari")
+  if not app then return false end
+  local axApp = hs.axuielement.applicationElement(app)
+  local menuBar = axApp and axApp.AXMenuBar
+  if not menuBar then return false end
+  for _, menu in ipairs(menuBar.AXChildren or {}) do
+    if menu.AXTitle == "File" then
+      for _, item in ipairs((menu.AXChildren[1] or {}).AXChildren or {}) do
+        if item.AXTitle == "New " .. SAFARI_PROFILE_NAME .. " Window" then
+          item:performAction("AXPress")
+          return true
+        end
+      end
+    end
+  end
+  return false
+end
+
+local function ensureProfileWindow()
+  if profileWindowExists() then return true end
+  hs.application.launchOrFocus("Safari")
+  hs.timer.usleep(500000)
+  if not clickNewProfileWindowMenuItem() then return false end
+  for _ = 1, 20 do
+    if profileWindowExists() then return true end
+    hs.timer.usleep(200000)
+  end
+  return false
+end
 
 -- Deliberately does not activate Safari or select any tab as current — the
 -- common case (already logged in) must be a true no-op, not a focus-yank or
@@ -45,29 +118,26 @@ local FIND_CANVAS_TAB = [[
 -- Only a freshly created tab needs the settle-wait, since reading a URL
 -- off an existing, already-loaded tab needs no delay.
 local function ensureTabs()
+  if not ensureProfileWindow() then
+    return false, nil
+  end
   local script = [[
     tell application "Safari"
-      if (count of windows) = 0 then
-        make new document
-      end if
   ]] .. FIND_CANVAS_TAB .. [[
       set isNewCanvasTab to false
       if targetTab is missing value then
-        tell window 1 to set targetTab to make new tab with properties {URL:"https://umich.instructure.com"}
+        tell profileWindow to set targetTab to make new tab with properties {URL:"https://umich.instructure.com"}
         set isNewCanvasTab to true
       end if
       set mailTab to missing value
-      repeat with w in windows
-        repeat with t in tabs of w
-          if (URL of t contains "mail.google.com") then
-            set mailTab to t
-            exit repeat
-          end if
-        end repeat
-        if mailTab is not missing value then exit repeat
+      repeat with t in tabs of profileWindow
+        if (URL of t contains "mail.google.com") then
+          set mailTab to t
+          exit repeat
+        end if
       end repeat
       if mailTab is missing value then
-        tell window 1 to set mailTab to make new tab with properties {URL:"https://mail.google.com"}
+        tell profileWindow to set mailTab to make new tab with properties {URL:"https://mail.google.com"}
       end if
       if isNewCanvasTab then
         set prevURL to ""
@@ -244,11 +314,31 @@ _G.oktaAutomatorRunOnce = function()
   factorClicked = false
   local ok, url = ensureTabs()
   if not ok or not url or url == "" then
-    actions.alert("Okta auto-verify: could not read the Canvas tab's URL")
+    actions.alert("Okta auto-verify: could not set up the " .. SAFARI_PROFILE_NAME .. " Safari window/Canvas tab")
     return "cannot_determine_url"
   end
   lastCanvasURL = url
   return flow.run(actions, opts)
+end
+
+-- Only the first unlock each morning should trigger this — not every
+-- unlock all day. hs.settings persists across reloads/sleep so the
+-- once-per-day mark survives a Hammerspoon config reload.
+local MORNING_START_HOUR = 6
+local MORNING_END_HOUR = 10 -- exclusive
+local LAST_RUN_DATE_SETTING = "oktaAutomator.lastRunDate"
+
+local function isWithinMorningWindow()
+  local hour = os.date("*t").hour
+  return hour >= MORNING_START_HOUR and hour < MORNING_END_HOUR
+end
+
+local function alreadyRanToday()
+  return hs.settings.get(LAST_RUN_DATE_SETTING) == os.date("%Y-%m-%d")
+end
+
+local function markRanToday()
+  hs.settings.set(LAST_RUN_DATE_SETTING, os.date("%Y-%m-%d"))
 end
 
 -- Must be a global (or otherwise rooted) reference — a `local` here is
@@ -257,7 +347,10 @@ end
 -- trigger this whole feature depends on stop silently and unpredictably.
 _G.oktaWatcher = hs.caffeinate.watcher.new(function(event)
   if event == hs.caffeinate.watcher.screensDidUnlock then
-    oktaAutomatorRunOnce()
+    if isWithinMorningWindow() and not alreadyRanToday() then
+      markRanToday()
+      oktaAutomatorRunOnce()
+    end
   end
 end)
 oktaWatcher:start()
