@@ -33,6 +33,19 @@ local function runAppleScript(script)
   return hs.osascript.applescript(script)
 end
 
+-- hs.alert.show is a 5-second on-screen toast with no record once it fades —
+-- every failure/success also gets appended here so a missed toast still
+-- leaves durable evidence of what actually happened on a given morning.
+local LOG_PATH = os.getenv("HOME") .. "/Library/Logs/okta-automator.log"
+
+local function appendLog(line)
+  local f = io.open(LOG_PATH, "a")
+  if f then
+    f:write(os.date("%Y-%m-%d %H:%M:%S") .. " " .. line .. "\n")
+    f:close()
+  end
+end
+
 -- Safari profile windows expose their profile in the AppleScript `name`
 -- property as "<Profile> — <page title>" (confirmed live) — there is no
 -- dedicated scripting property for it. Every lookup below is scoped to
@@ -126,7 +139,31 @@ local function ensureTabs()
   ]] .. FIND_CANVAS_TAB .. [[
       set isNewCanvasTab to false
       if targetTab is missing value then
-        tell profileWindow to set targetTab to make new tab with properties {URL:"https://umich.instructure.com"}
+        -- `count of tabs of w` and indexed `tab 1 of w` are unreliable in
+        -- Safari's AppleScript dictionary (confirmed live: both can return
+        -- 0/missing even on a window with a real tab) — only direct
+        -- `repeat ... in tabs of w` iteration is reliable, so counting is
+        -- done the same way every other tab lookup in this file already
+        -- does it, never via `count of` or positional indexing.
+        set blankTabCount to 0
+        set onlyTab to missing value
+        repeat with t in tabs of profileWindow
+          set blankTabCount to blankTabCount + 1
+          set onlyTab to t
+        end repeat
+        -- Reuse the window's own tab as the Canvas tab whenever that tab is
+        -- still just Safari's default blank page, rather than always adding
+        -- a new one — covers both "we just created this window" and "Safari
+        -- had already auto-restored a blank window for this profile before
+        -- we checked" (confirmed live: which one happens is a timing race,
+        -- not something this script controls), so a fresh/blank window
+        -- reliably ends up with 2 tabs, not 3.
+        if blankTabCount = 1 and (URL of onlyTab) is "favorites://" then
+          set targetTab to onlyTab
+          set URL of targetTab to "https://umich.instructure.com"
+        else
+          tell profileWindow to set targetTab to make new tab with properties {URL:"https://umich.instructure.com"}
+        end if
         set isNewCanvasTab to true
       end if
       set mailTab to missing value
@@ -156,6 +193,27 @@ local function ensureTabs()
           if settled then exit repeat
         end repeat
       end if
+      -- Safari sometimes opens/restores a second, unrelated window for the
+      -- same profile around the same time as the one just set up above —
+      -- confirmed live: a separate "<Profile> — Start Page" window holding
+      -- only the default blank tab. Close any such stray window so only the
+      -- Canvas/Mail window remains. Narrowly scoped to single-tab windows
+      -- still on the default blank page, so a window with real content is
+      -- never touched even if its name happens to match the profile.
+      delay 0.5
+      repeat with w in windows
+        if w is not profileWindow and (name of w) starts with "]] .. SAFARI_PROFILE_NAME .. [[ — " then
+          set strayTabCount to 0
+          set strayOnlyTab to missing value
+          repeat with t in tabs of w
+            set strayTabCount to strayTabCount + 1
+            set strayOnlyTab to t
+          end repeat
+          if strayTabCount = 1 and (URL of strayOnlyTab) is "favorites://" then
+            close w
+          end if
+        end if
+      end repeat
       return URL of targetTab
     end tell
   ]]
@@ -308,6 +366,42 @@ end
 
 actions.alert = function(message)
   hs.alert.show(message, 5)
+  appendLog(message)
+end
+
+-- Best-effort, depth-limited AX tree dump for forensic logging only — never
+-- used to drive automation decisions, so loose pcall-everything is fine
+-- here even though it wouldn't be for the real click-finding logic above.
+local function dumpAXTree(element, depth, maxDepth)
+  if not element or depth > maxDepth then return "" end
+  local okRole, role = pcall(function() return element.AXRole end)
+  local okId, identifier = pcall(function() return element.AXIdentifier end)
+  local okTitle, title = pcall(function() return element.AXTitle end)
+  local line = string.rep("  ", depth)
+    .. "role=" .. tostring(okRole and role or "?")
+    .. " id=" .. tostring(okId and identifier or "?")
+    .. " title=" .. tostring(okTitle and title or "?")
+  local lines = { line }
+  local okChildren, children = pcall(function() return element.AXChildren end)
+  if okChildren and children then
+    for _, c in ipairs(children) do
+      table.insert(lines, dumpAXTree(c, depth + 1, maxDepth))
+    end
+  end
+  return table.concat(lines, "\n")
+end
+
+-- Captured on an approve-button timeout so a stale `confirmButton`
+-- AXIdentifier assumption (see KNOWN_ISSUES.md) shows up directly in the
+-- log next time, instead of needing another live reproduction to diagnose.
+local function dumpOktaVerifyState()
+  local app = hs.application.find("Okta Verify")
+  if not app then return "Okta Verify AX dump: app not running" end
+  local win = app:allWindows()[1]
+  if not win then return "Okta Verify AX dump: app running, no window" end
+  local axWin = hs.axuielement.windowElement(win)
+  if not axWin then return "Okta Verify AX dump: window found, no AX element" end
+  return "Okta Verify AX dump:\n" .. dumpAXTree(axWin, 0, 4)
 end
 
 _G.oktaAutomatorRunOnce = function()
@@ -315,10 +409,17 @@ _G.oktaAutomatorRunOnce = function()
   local ok, url = ensureTabs()
   if not ok or not url or url == "" then
     actions.alert("Okta auto-verify: could not set up the " .. SAFARI_PROFILE_NAME .. " Safari window/Canvas tab")
+    hs.settings.set("oktaAutomator.lastResult", "cannot_determine_url")
     return "cannot_determine_url"
   end
   lastCanvasURL = url
-  return flow.run(actions, opts)
+  local result = flow.run(actions, opts)
+  appendLog("run result: " .. tostring(result))
+  if result == "timeout_approve" then
+    appendLog(dumpOktaVerifyState())
+  end
+  hs.settings.set("oktaAutomator.lastResult", result)
+  return result
 end
 
 -- Only the first unlock each morning should trigger this — not every
